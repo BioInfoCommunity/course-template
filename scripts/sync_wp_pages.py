@@ -11,24 +11,23 @@ Features:
 - Child pages (leaf pages) are saved as prefixed files: 010-slug.md
 - Converts HTML -> Markdown using markdownify; figures, boxes and Mol* 3D viewers stay as HTML
 - Adds Jekyll front matter (layout + title) to every page
-- Local-only: writes to the current directory (run it from the course repo root)
+- Local-only: writes to a new output directory and a separate import report
 
 Usage:
-  python sync_wp_pages.py https://www.ebi.ac.uk/training/online/courses/<course>/
+  python sync_wp_pages.py https://www.ebi.ac.uk/training/online/courses/<course>/ --output-dir <new-dir> --report <new-report.md>
 """
 
 import html
+import argparse
+import json
 import re
 import requests
-import shutil
 import sys
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlparse, urlunparse
 from pathlib import Path
 import markdownify
-import os
-
-OUTPUT_DIR = os.getcwd()  # Write to the course repo root
+from bs4 import BeautifulSoup
 
 
 # Markdown cannot express everything the WordPress pages use. These blocks are
@@ -56,7 +55,36 @@ def keep_box(match):
     return f'<div class="vf-box vf-box--outline">\n<p>{match.group(1).strip()}</p>\n</div>'
 
 
-def to_markdown(html_content):
+def h5p_metadata(page_url):
+    """Read the embed URL and resizer from the public H5P integration on this page."""
+    try:
+        response = requests.get(page_url, timeout=20)
+        response.raise_for_status()
+        match = re.search(r'H5PIntegration\s*=\s*(\{.*?\});', response.text, re.S)
+        return json.loads(match.group(1)).get('contents', {}) if match else {}
+    except (requests.RequestException, ValueError):
+        return {}
+
+
+def checked_embed(url, page_url):
+    """Only accept embed endpoints on the source origin and reject unavailable pages."""
+    target = urlparse(urljoin(page_url, url))
+    source = urlparse(page_url)
+    if target.scheme != 'https' or target.netloc != source.netloc:
+        return False, 'Embed URL is not HTTPS on the source host'
+    try:
+        response = requests.get(target.geturl(), timeout=20)
+        response.raise_for_status()
+        if urlparse(response.url).netloc != source.netloc:
+            return False, 'Embed redirected to another host'
+        if 'content unavailable' in response.text.lower() or not re.search(r'h5p', response.text, re.I):
+            return False, 'Embed response is unavailable or is not identifiable as H5P'
+        return True, 'Embed endpoint returned H5P content; browser review required'
+    except requests.RequestException as exc:
+        return False, f'Embed check failed: {exc}'
+
+
+def to_markdown(html_content, page_url='', report=None):
     """Convert page HTML to Markdown, keeping what Markdown cannot express as HTML."""
     kept = []
 
@@ -75,6 +103,58 @@ def to_markdown(html_content):
     html_content = FIGURE_BLOCK.sub(keep(lambda m: m.group(0)), html_content)
     html_content = BOX_BLOCK.sub(keep(keep_box), html_content)
 
+    soup = BeautifulSoup(html_content, 'html.parser')
+    entries = report if report is not None else []
+    metadata = h5p_metadata(page_url) if soup.select('iframe.h5p-iframe') and page_url else {}
+    for tag in list(soup.find_all(['iframe', 'video'])):
+        if tag.parent is None:
+            continue
+        kind = 'video' if tag.name == 'video' else 'iframe'
+        detail = tag.get('title') or tag.get('src') or tag.get('data-src') or kind
+        status, note = 'inserted', ''
+        if tag.name == 'iframe' and 'h5p-iframe' in tag.get('class', []):
+            kind = 'H5P'
+            info = metadata.get('cid-' + str(tag.get('data-content-id', '')), {})
+            embed_url = info.get('url', '')
+            ok, note = checked_embed(embed_url, page_url) if embed_url else (False, 'No public embed URL found')
+            if embed_url:
+                note += f'; embed URL: {urljoin(page_url, embed_url)}'
+            if ok:
+                embed = soup.new_tag('iframe', src=urljoin(page_url, embed_url), title=tag.get('title', 'H5P activity'))
+                embed['width'], embed['height'], embed['allowfullscreen'] = '100%', '500', ''
+                resizer = BeautifulSoup(info.get('resizeCode', ''), 'html.parser').find('script')
+                if resizer and urlparse(urljoin(page_url, resizer.get('src', ''))).netloc == urlparse(page_url).netloc:
+                    resizer['src'] = urljoin(page_url, resizer['src'])
+                    block = str(embed) + '\n' + str(resizer)
+                else:
+                    ok, note = False, 'No trusted H5P resizer URL found'
+            if not ok:
+                status = 'fallback link'
+                block = f'<p><a href="{html.escape(page_url, quote=True)}">View this activity on EMBL-EBI Training</a></p>'
+        else:
+            for element in [tag] + tag.find_all(['source', 'track']):
+                src = element.get('src') or element.get('data-src')
+                if src:
+                    absolute = urljoin(page_url, src)
+                    parsed = urlparse(absolute)
+                    if parsed.scheme not in ('https', 'http'):
+                        continue
+                    if element.name == 'iframe' and parsed.hostname in ('youtube.com', 'www.youtube.com', 'www.youtube-nocookie.com') and parsed.path.startswith('/embed/'):
+                        absolute = urlunparse(parsed._replace(scheme='https', netloc='www.youtube-nocookie.com'))
+                    element['src'] = absolute
+                    element.attrs.pop('data-src', None)
+            if tag.name == 'iframe' and urlparse(tag.get('src', '')).scheme not in ('https', 'http'):
+                status, note = 'review', 'Iframe has no valid HTTP(S) source URL'
+                block = f'<p><a href="{html.escape(page_url, quote=True)}">View embedded content on the source page</a></p>'
+            else:
+                block = str(tag)
+        entries.append({'page': page_url, 'type': kind, 'detected': detail, 'status': status, 'note': note})
+        placeholder = soup.new_tag('p')
+        placeholder.string = f'KEPTHTMLBLOCK{len(kept)}'
+        kept.append(block)
+        tag.replace_with(placeholder)
+    html_content = str(soup)
+
     md = markdownify.markdownify(html_content, heading_style="ATX", sub_symbol="<sub>", sup_symbol="<sup>")
     for i, block in enumerate(kept):
         md = md.replace(f"KEPTHTMLBLOCK{i}", block, 1)
@@ -91,14 +171,14 @@ def fetch_pages(api_url):
     page_num = 1
     while True:
         print(f"Fetching page {page_num}...")
-        resp = requests.get(api_url, params={"per_page": 100, "page": page_num})
-        if resp.status_code != 200:
-            print(f"Stopped fetching (status {resp.status_code}).")
-            break
+        resp = requests.get(api_url, params={"per_page": 100, "page": page_num}, timeout=30)
+        resp.raise_for_status()
         data = resp.json()
         if not data:
             break
         pages.extend(data)
+        if page_num >= int(resp.headers.get('X-WP-TotalPages', '1')):
+            break
         page_num += 1
     return pages
 
@@ -170,7 +250,7 @@ def prefix_for(page_id, index_map, padding_map):
     return ""
 
 
-def write_page(page, by_parent, index_map, padding_map, base_dir):
+def write_page(page, by_parent, index_map, padding_map, base_dir, report):
     """
     Recursively write page and its children under base_dir.
     If page has children -> create directory named <prefix><slug>/ and write parent content to index.md
@@ -180,7 +260,8 @@ def write_page(page, by_parent, index_map, padding_map, base_dir):
     slug = page.get("slug", f"page-{pid}")
     title = html.unescape(page.get("title", {}).get("rendered", "")).strip()
     html_content = page.get("content", {}).get("rendered", "")
-    md_content = to_markdown(html_content)
+    first_entry = len(report)
+    md_content = to_markdown(html_content, page.get('link', ''), report)
 
     children = sorted(
         by_parent.get(pid, []),
@@ -204,18 +285,28 @@ def write_page(page, by_parent, index_map, padding_map, base_dir):
     # Write the markdown file (parent content or leaf content)
     with open(filepath, "w", encoding="utf-8") as f:
         f.write(f"{front_matter(title)}# {title}\n\n{md_content}")
+    for entry in report[first_entry:]:
+        entry['file'] = str(filepath)
 
     print(f"✅ Created: {filepath}")
 
     # Process children recursively
     for child in children:
-        write_page(child, by_parent, index_map, padding_map, page_dir)
+        write_page(child, by_parent, index_map, padding_map, page_dir, report)
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python sync_wp_pages.py <course URL>")
-    pages = fetch_pages(pages_api_url(sys.argv[1]))
+    parser = argparse.ArgumentParser(description='Import a WordPress course into a new directory.')
+    parser.add_argument('course_url')
+    parser.add_argument('--output-dir', required=True, help='New directory for imported pages')
+    parser.add_argument('--report', required=True, help='New report file, outside the output directory')
+    parser.add_argument('--compare-url', help='Optional published course base URL for review links')
+    args = parser.parse_args()
+    base_dir = Path(args.output_dir).resolve()
+    report_path = Path(args.report).resolve()
+    if base_dir.exists() or report_path.exists() or base_dir in report_path.parents:
+        parser.error('Output directory and report must not exist; report must be outside the output directory')
+    pages = fetch_pages(pages_api_url(args.course_url))
     if not pages:
         print("No pages fetched. Exiting.")
         return
@@ -229,14 +320,26 @@ def main():
         key=lambda x: (x.get("menu_order", 0), x.get("title", {}).get("rendered", "").lower())
     )
 
-    base_dir = Path(OUTPUT_DIR)
-    if base_dir.exists():
-        # shutil.rmtree(base_dir)
-        print(f"Output directory '{base_dir}' already exists. Contents may be overwritten.")
-    base_dir.mkdir(parents=True, exist_ok=True)
+    base_dir.mkdir(parents=True, exist_ok=False)
+    report = []
 
     for page in top_pages:
-        write_page(page, by_parent, index_map, padding_map, base_dir)
+        write_page(page, by_parent, index_map, padding_map, base_dir, report)
+
+    with report_path.open('x', encoding='utf-8') as f:
+        f.write('# WordPress import report\n\n')
+        f.write(f'Total elements: {len(report)}\n\n')
+        for kind in sorted({item['type'] for item in report}):
+            f.write(f"- {kind}: {sum(item['type'] == kind for item in report)}\n")
+        f.write('\n')
+        for index, item in enumerate(report, 1):
+            f.write(f"## {index}. {item['type']}: {item['detected']}\n\n")
+            for key in ('page', 'file', 'status', 'note'):
+                f.write(f"- **{key.title()}:** {item.get(key, '')}\n")
+            if args.compare_url and item['page'].startswith(args.course_url.rstrip('/') + '/'):
+                relative = item['page'][len(args.course_url.rstrip('/')):].lstrip('/')
+                f.write(f"- **Published page (unverified):** {urljoin(args.compare_url.rstrip('/') + '/', relative)}\n")
+            f.write('\n')
 
     print(f"\n🎉 Export complete. Pages written to '{base_dir}'.")
 
