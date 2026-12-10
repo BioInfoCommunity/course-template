@@ -33,6 +33,19 @@ Besides the usual course fields, `_data/<lang>.yml` needs `course.image` and a
 Optional: `course.space_url` (and `course.space_text`) adds a link to the course's
 community space before the hero kicker, e.g. "AlphaFold & structural biology | Online tutorial".
 
+## Preview a course locally
+
+With Docker running, build and serve a temporary copy of a course using the
+current template checkout. The script does not change the course repository;
+press Ctrl-C to stop the preview and remove the temporary files.
+
+```sh
+scripts/preview-course.sh /path/to/course-repo
+```
+
+The default language folder is `en` and the default port is `4020`. Override
+them with `--lang pt` or `--port 4021` if needed.
+
 To import pages from WordPress into a new directory, install the dependencies and run:
 
 ```sh
