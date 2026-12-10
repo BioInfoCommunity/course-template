@@ -33,11 +33,15 @@ Besides the usual course fields, `_data/<lang>.yml` needs `course.image` and a
 Optional: `course.space_url` (and `course.space_text`) adds a link to the course's
 community space before the hero kicker, e.g. "AlphaFold & structural biology | Online tutorial".
 
-To sync pages from WordPress, run from the course repo root:
+To import pages from WordPress into a new directory, install the dependencies and run:
 
+```sh
+python3 -m pip install -r requirements.txt
+python3 scripts/sync_wp_pages.py https://www.ebi.ac.uk/training/online/courses/<course>/ \
+  --output-dir /path/to/new-course-directory --report /path/to/new-import-report.md
 ```
-python ../course-template/scripts/sync_wp_pages.py https://www.ebi.ac.uk/training/online/courses/<course>/
-```
+
+Both paths must be new; the report must be outside the output directory. The import retains video and iframe HTML, converts YouTube embeds to youtube-nocookie.com, and records each item in the report. H5P embeds are used only when the public embed response and resizer are available; otherwise a link to the original page is provided. Review rendered content and functionality before publication.
 
 ## Inspect a course before importing
 
